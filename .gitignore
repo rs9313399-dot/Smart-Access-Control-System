@@ -1,0 +1,30 @@
+# Arduino build artifacts
+build/
+*.elf
+*.hex
+*.bin
+*.map
+*.eep
+*.o
+*.d
+
+# Arduino IDE temporary files
+*.ino.eide.*
+
+# Editor and IDE files
+.vscode/
+.idea/
+*.suo
+*.user
+*.swp
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local credentials and private configuration
+.env
+.env.*
+secrets.h
+credentials.h
