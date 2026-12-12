@@ -4,6 +4,16 @@
   Core: ESP8266 Arduino core 3.x   Board: NodeMCU 1.0 (ESP-12E Module)
 
   NOT validated for high-security commercial use. See README.md.
+
+  IR learning fixes in this version:
+   - Learn mode times out after 20 s and can be cancelled from the web UI
+   - Web UI now reports "saved" / "code already used" / "timed out"
+   - Bigger IR capture buffer + 50 ms timeout (long frames no longer split/overflow)
+   - RC5/RC6 toggle bit masked, 64-bit codes folded to 32 bit
+   - Held key no longer repeats digits; protocol name shown in test mode
+   - v3: 15 ms IR timeout (50 ms merged NEC repeat frames), learn needs 2 identical reads,
+     200 ms debounce, '*' entry no longer hidden by old LCD message, dropped-frame counter
+   NOTE: after flashing this version, re-learn all remote keys.
 */
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
@@ -128,6 +138,9 @@ td:first-child{width:1%;color:var(--mut);white-space:nowrap}
 #toast.show{opacity:1}
 #toast.bad{background:var(--bad);color:#fff}
 .wrap{width:min(420px,100%);margin:8vh auto;padding:16px}
+body{display:flex;flex-direction:column;min-height:100vh}
+footer{margin-top:auto;padding:18px 14px;text-align:center;color:var(--mut);font-size:13px}
+footer a{color:inherit;font-weight:400;text-decoration:none}
 @media(max-width:620px){
  header{padding:13px 15px}
  nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;overflow:visible}
@@ -192,10 +205,11 @@ td:first-child{width:1%;color:var(--mut);white-space:nowrap}
 
 <section id="t_ir" hidden>
  <div class="card"><h2>Remote buttons</h2>
-  <p class="mut">Click Learn, then press the remote button you want. Codes are saved on the device. Different remotes use different codes.</p>
-  <div class="keys" id="keys"></div></div>
+  <p class="mut">Click Learn, then press the remote button you want, and press the SAME button a second time to confirm (20 s). Codes are saved on the device. Different remotes use different codes.</p>
+  <div class="keys" id="keys"></div>
+  <div class="row"><button class="b o" onclick="learn(-1)">Cancel learning</button></div></div>
  <div class="card"><h2>Live receiver / test</h2>
-  <div class="grid"><div class="tile"><small>Last code</small><b id="ir_last">-</b></div><div class="tile"><small>Mapped to</small><b id="ir_fn">-</b></div></div>
+  <div class="grid"><div class="tile"><small>Last code</small><b id="ir_last">-</b></div><div class="tile"><small>Mapped to</small><b id="ir_fn">-</b></div><div class="tile"><small>Dropped frames</small><b id="ir_bad">0</b></div></div>
   <div class="row"><button class="b o" id="testBtn" onclick="toggleTest()">Start test mode</button></div>
   <p class="mut">Test mode (60 s) shows pressed codes without entering anything into the password buffer.</p></div>
 </section>
@@ -236,6 +250,7 @@ td:first-child{width:1%;color:var(--mut);white-space:nowrap}
  <table id="logT"></table><div class="row"><button class="b o" onclick="loadLogs()">Refresh</button></div></div></section>
 
 </main></div>
+<footer>Powered by <a href="https://yvytechnologies.com/" target="_blank" rel="noopener noreferrer">YVY Technologies</a></footer>
 <div id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -243,7 +258,7 @@ const $=i=>document.getElementById(i);
 const TABS=[['overview','Overview'],['access','Access'],['otp','OTP'],['ir','IR Remote'],['lock','Lock'],['time','Timing'],['dev','Device'],['logs','Logs']];
 const KN=['0','1','2','3','4','5','6','7','8','9','Enter / OK','Clear / Backspace','Cancel'];
 const OV=[['dev','Device'],['wifi','Wi-Fi'],['lock','Lock status'],['mech','Mechanism'],['otp','OTP'],['last','Last access attempt'],['rem','Unlock remaining'],['mem','Free memory']];
-let T='',poll=0,prevL=-1,cur='overview',testOn=false,setupMode=false,C={};
+let T='',poll=0,prevL=-1,lsP=-1,ldP=-1,lpP=0,lmP=-1,cur='overview',testOn=false,setupMode=false,C={};
 const dur=s=>{s=Math.max(0,s|0);const h=s/3600|0,m=s%3600/60|0,x=s%60;return(h?h+'h ':'')+(h||m?m+'m ':'')+x+'s'};
 function toast(m,b){const t=$('toast');t.textContent=m;t.className=b?'show bad':'show';clearTimeout(t._h);t._h=setTimeout(()=>t.className='',2800)}
 async function api(p,d){
@@ -256,7 +271,7 @@ async function showAuth(){
  const s=await (await fetch('/api/state')).json();setupMode=!s.configured;
  $('aTitle').textContent=setupMode?'First-time setup':'Admin login';$('setupF').hidden=!setupMode;$('loginF').hidden=setupMode}
 function enter(j){T=j.token;$('auth').hidden=true;$('app').hidden=false;
- ['l1','s1','s2','s3','s4'].forEach(i=>$(i).value='');tab('overview');loadCfg();tick();clearInterval(poll);poll=setInterval(tick,1000)}
+ ['l1','s1','s2','s3','s4'].forEach(i=>$(i).value='');lsP=-1;ldP=-1;lmP=-1;lpP=0;prevL=-1;tab('overview');loadCfg();tick();clearInterval(poll);poll=setInterval(tick,1000)}
 async function doLogin(){const j=await api('/api/login',{mpw:$('l1').value});if(j.ok)enter(j)}
 async function doSetup(){
  if($('s1').value!==$('s2').value)return toast('Master passwords do not match',1);
@@ -292,17 +307,22 @@ async function tick(){
   $('x_rm').textContent=s.otp=='Active'?dur(s.otpRem):'-';$('x_us').textContent=s.otpUses+' / '+s.otpMax}
  else{['x_cr','x_ex','x_rm','x_us'].forEach(i=>$(i).textContent='-')}
  if(s.otp!='Active'){$('otpBox').hidden=true;$('otpNote').hidden=true}
- $('ir_last').textContent=s.irLast?s.irLast+' ('+dur(s.irLastAge)+' ago)':'-';$('ir_fn').textContent=s.irFn;
+ $('ir_last').textContent=s.irLast?s.irLast+' '+s.irProto+' ('+dur(s.irLastAge)+' ago)':'-';$('ir_fn').textContent=s.irFn;$('ir_bad').textContent=s.bad;
  testOn=!!s.test;$('testBtn').textContent=testOn?'Stop test mode':'Start test mode';
  for(let i=0;i<13;i++)$('key'+i).className='key'+(s.learn==i?' learn':'');
- if(prevL>=0&&s.learn<0){loadCfg();toast('Button saved')}prevL=s.learn}
+ if(lsP>=0&&s.ls!=lsP){loadCfg();toast('Button saved')}
+ else if(prevL>=0&&s.learn<0)toast('Learning stopped / timed out',1);
+ else if(s.lp&&!lpP)toast('Press the same button once more to confirm');
+ if(ldP>=0&&s.ld!=ldP)toast('That code is already used by another key',1);
+ if(lmP>=0&&s.lm!=lmP)toast('Two reads differ - press again (check IR wiring)',1);
+ lsP=s.ls;ldP=s.ld;lmP=s.lm;lpP=s.lp;prevL=s.learn}
 async function genOtp(){const j=await api('/api/otp/gen',{});if(j.ok){$('otpBox').textContent=j.otp;$('otpBox').hidden=false;$('otpNote').hidden=false;tick()}}
 async function revOtp(){const j=await api('/api/otp/revoke',{});if(j.ok){toast('OTP revoked');tick()}}
 async function saveOtp(){const v=$('o_val').value*$('o_unit').value;
  const j=await api('/api/cfg',{otpLen:$('o_len').value,otpValidSec:v,otpMax:$('o_max').value});if(j.ok){toast('OTP settings saved');loadCfg()}}
 async function chgAcc(){if($('a1').value!==$('a2').value)return toast('Passwords do not match',1);
  const j=await api('/api/pass/access',{apw:$('a1').value,mpw:$('a3').value});if(j.ok){toast('Access password updated');['a1','a2','a3'].forEach(i=>$(i).value='')}}
-async function learn(i){const j=await api('/api/ir/learn',{k:i});if(j.ok)toast('Press the remote button now')}
+async function learn(i){const j=await api('/api/ir/learn',{k:i});if(j.ok)toast(i>=0?'Press the remote button now (20 s)':'Learning cancelled')}
 async function toggleTest(){await api('/api/ir/test',{on:testOn?0:1});tick()}
 async function saveLock(){const j=await api('/api/cfg',{lockType:$('k_type').value,servoLocked:$('k_sl').value,servoUnlocked:$('k_su').value,autoRelock:$('k_ar').value});if(j.ok){toast('Saved');loadCfg()}}
 async function lockAct(a){const j=await api('/api/lock',{action:a});if(j.ok)toast(a=='close'?'Locking':'Unlocking')}
@@ -336,6 +356,7 @@ showAuth();
 #define IR_LOCKOUT_MS  30000UL
 #define WEB_MAX_FAILS  5
 #define WEB_LOCKOUT_MS 60000UL
+#define LEARN_MS       20000UL    // IR learn mode timeout
 
 // ======================= GLOBALS =======================
 Config cfg;
@@ -343,7 +364,7 @@ Otp otp;
 ESP8266WebServer server(80);
 DNSServer dns;
 IPAddress apIP(192, 168, 4, 1);
-IRrecv irrecv(PIN_IR);
+IRrecv irrecv(PIN_IR, 1024, 15, true);   // big buffer; 15 ms timeout so NEC repeat frames are NOT merged into the key frame
 decode_results irRes;
 Servo sv;
 LiquidCrystal_I2C* lcd = nullptr;
@@ -391,7 +412,11 @@ bool isOpen = false;
 uint32_t openAt = 0, cooldownUntil = 0;
 
 // ---- IR ----
-int8_t learnIdx = -1;
+int8_t learnIdx = -1; uint32_t learnUntil = 0;
+uint16_t learnSaved = 0, learnDup = 0;     // counters so the web UI can report results
+char lastProto[14] = "";
+uint32_t learnPend = 0, learnPendAt = 0;   // 1st read waiting for confirmation
+uint16_t learnMis = 0, irBad = 0;         // mismatch counter / overflow (dropped) frames
 bool testMode = false; uint32_t testUntil = 0;
 uint32_t lastCode = 0, lastCodeT = 0, lastAcceptMs = 0; bool hasCode = false;
 char ent[9]; uint8_t entLen = 0; uint32_t entAt = 0;
@@ -552,27 +577,69 @@ void submitEntry() {
   }
   denyIr();
 }
+
+// Normalise a decoded IR value into a stable 32-bit key code:
+//  - RC5/RC6 toggle bit flips on every press, so mask it out
+//  - values wider than 32 bit are folded instead of truncated
+uint32_t irNormalize(const decode_results& r) {
+  uint64_t v = r.value;
+  if (r.decode_type == RC5) v &= ~0x800ULL;
+  else if (r.decode_type == RC6) v &= ~0x10000ULL;
+  return (uint32_t)v ^ (uint32_t)(v >> 32);
+}
+
+#define IR_DEBOUNCE_MS 200   // same code inside this window = bounce / held key
+
 void irTick() {
   if (testMode && timeUp(testUntil)) testMode = false;
+  if (learnIdx >= 0 && timeUp(learnUntil)) {
+    learnIdx = -1; learnPend = 0; say("Learn Timeout", "Try Again", 1500); buzz(P_WARN);
+  }
   if (entLen && millis() - entAt > 15000) clearEnt();
   if (!irrecv.decode(&irRes)) return;
-  uint32_t code = (uint32_t)irRes.value; bool rep = irRes.repeat; bool ovf = irRes.overflow;
+
+  uint32_t code = irNormalize(irRes);
+  bool rep = irRes.repeat, ovf = irRes.overflow;
+  String pn = typeToString(irRes.decode_type);
   irrecv.resume();
-  if (ovf || rep || code == 0 || code == 0xFFFFFFFFUL) return;
-  if (code == lastCode && millis() - lastAcceptMs < 300) return;
-  lastCode = code; lastAcceptMs = millis(); lastCodeT = millis(); hasCode = true;
+
+  if (ovf) { irBad++; return; }
+  if (rep || code == 0 || code == 0xFFFFFFFFUL) return;
+  uint32_t now = millis();
+  // Refresh the window on every identical frame so a held key never auto-repeats a digit.
+  if (code == lastCode && now - lastAcceptMs < IR_DEBOUNCE_MS) { lastAcceptMs = now; return; }
+  lastCode = code; lastAcceptMs = now; lastCodeT = now; hasCode = true;
+  strlcpy(lastProto, pn.c_str(), sizeof(lastProto));
 
   if (learnIdx >= 0) {
     int8_t f = findKey(code);
-    if (f >= 0 && f != learnIdx) { say("Key Already Used", "Press Other Key", 1500); buzz(P_WARN); return; }
+    if (f >= 0 && f != learnIdx) {
+      learnPend = 0; learnDup++; say("Key Already Used", "Press Other Key", 1500); buzz(P_WARN); return;
+    }
+    // Two-step confirmation: the same code must be read twice in a row.
+    // A single noisy/corrupted read can never be saved as a key.
+    if (!learnPend) {
+      learnPend = code; learnPendAt = now; learnUntil = now + LEARN_MS;
+      say("Press Same Key", "Again: Confirm", 3000); buzz(P_KEY); return;
+    }
+    if (learnPend != code || now - learnPendAt > 8000UL) {
+      bool differ = (learnPend != code);
+      learnPend = code; learnPendAt = now;
+      if (differ) learnMis++;
+      say("Reads Differ", "Press Again", 2000); buzz(P_WARN); return;
+    }
+    learnPend = 0;
     cfg.irCodes[learnIdx] = code; cfgSave(); logEv(EV_IR_CFG);
-    learnIdx = -1; say("Settings Saved", "Successfully", 1500); buzz(P_OK); return;
+    learnIdx = -1; learnSaved++;
+    say("Settings Saved", "Successfully", 1500); buzz(P_OK);
+    lastAcceptMs = millis();
+    return;
   }
   if (testMode) return;
   int8_t k = findKey(code);
   if (k < 0) return;
   if (lockedOut()) { buzz(P_ERR); return; }
-  entAt = millis(); lcdDirty = true;
+  entAt = millis(); msgUntil = millis(); lcdDirty = true;   // msgUntil: hide old message so '*' entry shows
   if (k <= 9) { if (entLen < 8) { ent[entLen++] = '0' + k; ent[entLen] = 0; } buzz(P_KEY); }
   else if (k == 10) submitEntry();
   else if (k == 11) { if (entLen) ent[--entLen] = 0; buzz(P_KEY); }
@@ -721,13 +788,15 @@ void hStatus() {
     "{\"ok\":true,\"up\":%lu,\"heap\":%u,\"ssid\":\"%s\",\"ip\":\"192.168.4.1\",\"clients\":%u,"
     "\"lock\":\"%s\",\"type\":%u,\"rem\":%ld,\"otp\":\"%s\",\"otpRem\":%ld,\"otpAge\":%lu,"
     "\"otpUses\":%u,\"otpMax\":%u,\"otpValid\":%lu,\"last\":\"%s\",\"lastAge\":%lu,"
-    "\"irLast\":\"%s\",\"irLastAge\":%lu,\"irFn\":\"%s\",\"learn\":%d,\"test\":%u}",
+    "\"irLast\":\"%s\",\"irLastAge\":%lu,\"irFn\":\"%s\",\"learn\":%d,\"test\":%u,"
+    "\"ls\":%u,\"ld\":%u,\"irProto\":\"%s\",\"lp\":%u,\"lm\":%u,\"bad\":%u}",
     (unsigned long)(now / 1000), ESP.getFreeHeap(), cfg.ssid, WiFi.softAPgetStationNum(),
     isOpen ? "UNLOCKED" : "LOCKED", cfg.lockType, rem, os, orem,
     (unsigned long)(otp.exists ? (now - otp.createdMs) / 1000 : 0), otp.uses, otp.maxUses,
     (unsigned long)(otp.validMs / 1000), hasLast ? EVN[lastAcc] : "",
     (unsigned long)(hasLast ? now / 1000 - lastAccT : 0), irs,
-    (unsigned long)(hasCode ? (now - lastCodeT) / 1000 : 0), fn, learnIdx, testMode ? 1 : 0);
+    (unsigned long)(hasCode ? (now - lastCodeT) / 1000 : 0), fn, learnIdx, testMode ? 1 : 0,
+    learnSaved, learnDup, lastProto, learnPend ? 1 : 0, learnMis, irBad);
   sendJ(jb, 200);
 }
 void hCfgGet() {
@@ -818,8 +887,8 @@ void hIrLearn() {
   if (!needAuth()) return;
   bool bad = false; long v;
   if (!argInt("k", -1, 12, v, bad)) { sendErr("Bad key", 200); return; }
-  learnIdx = (int8_t)v; testMode = false;
-  if (learnIdx >= 0) say("IR Learning Mode", "Press Remote Key", 1000);
+  learnIdx = (int8_t)v; testMode = false; learnPend = 0;
+  if (learnIdx >= 0) { learnUntil = millis() + LEARN_MS; say("IR Learning Mode", "Press Remote Key", 1000); }
   lcdDirty = true; sendOk();
 }
 void hIrTest() {
@@ -895,6 +964,7 @@ void setup() {
   dns.start(53, "*", apIP);
 
   irrecv.enableIRIn();
+  irrecv.setTolerance(30);                   // a bit more timing tolerance (Wi-Fi interrupt jitter)
 
   server.collectHeaders("X-Token");
   server.on("/", HTTP_GET, hIndex);
@@ -931,7 +1001,7 @@ void loop() {
   lockTick();
   otpTick();
   buzzTick();
-  resetButtonTick();
+  resetButtonTick(); 
   lcdTick();
   if (restartAt && timeUp(restartAt)) { delay(50); ESP.restart(); }
   yield();
